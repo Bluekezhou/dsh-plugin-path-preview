@@ -45,3 +45,18 @@ test('permission refusal does not fall through to directory enumeration',async()
 test('late response cannot navigate after tab/session switches or disposal',async()=>{
  let resolve;const f=setup({stat:()=>new Promise(r=>resolve=r)});const pending=f.viewer.open({sessionId:'sess',path:'foo'});f.switch('next');resolve(ok({absolutePath:'/foo'}));assert.equal(await pending,false);assert.equal(f.opened.length,0);f.dispose();assert.equal(await f.viewer.open({sessionId:'next',path:'/foo'}),false);
 });
+test('probes share one cache per session, limit concurrency and are cleared on session switch',async()=>{
+ const waits=[];const f=setup({stat:(_,p)=>new Promise(r=>waits.push(()=>r(p==='/gone'?err('workspace-file/not-found'):ok({absolutePath:p}))))});
+ const paths=['/a','/b','/c','/d','/e','/gone'];const all=paths.map(p=>f.viewer.probe('sess',p));
+ assert.equal(f.viewer.probe('sess','/a'),all[0],'in-flight probe is shared');
+ await Promise.resolve();assert.equal(f.calls.length,4,'at most four probes run at once');
+ while(waits.length){waits.shift()();await new Promise(r=>setTimeout(r,0));}
+ assert.deepEqual(await Promise.all(all),[true,true,true,true,true,false]);
+ assert.equal(f.viewer.known('sess','/a'),true);assert.equal(f.viewer.known('sess','/gone'),false);assert.equal(f.calls.length,6);
+ await f.viewer.probe('sess','/a');assert.equal(f.calls.length,6,'cached answer is reused');
+ f.switch('next');assert.equal(f.viewer.known('sess','/a'),undefined);
+});
+test('a directory outside the workspace is not linkable even though stat reports a directory',async()=>{
+ const f=setup({stat:dir,list:()=>err('workspace-file/outside-workspace')});assert.equal(await f.viewer.probe('sess','/srv/data'),false);
+ const g=setup({stat:dir,list:()=>ok({path:'src',entries:[]})});assert.equal(await g.viewer.probe('sess','src'),true);
+});

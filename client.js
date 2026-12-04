@@ -19,7 +19,7 @@ function createPathViewer(ctx, React) {
   const listeners=new Set();
   const subscribe=fn=>{listeners.add(fn);return ()=>listeners.delete(fn);};
   const publish=next=>{state=next; for(const fn of listeners)fn();};
-  const reset=()=>{controller?.abort();controller=null;publish(null);};
+  const reset=()=>{controller?.abort();controller=null;probes.clear();publish(null);};
   ctx.effect(()=>{const off=side.mounted.subscribe(reset);return ()=>{disposed=true;off();reset();listeners.clear();};});
   const fileAddress=(sessionId,path)=>{
     const esc=s=>encodeURIComponent(s).replace(/%3A/gi,':');
@@ -31,50 +31,96 @@ function createPathViewer(ctx, React) {
   }
   const codeOf=r=>r?.error?.code;
   const errKey=code=>code==='workspace-file/outside-workspace'?'outside':code==='workspace-file/not-found'?'missing':code==='workspace-file/not-directory'?'other':'denied';
+  // Shared by clicks and link probes. Returns null when `live()` turns false mid-way.
+  async function resolve(sessionId,raw,signal,live){
+    let stage='path';
+    const fail=(error,code)=>({error,code,stage});
+    try{
+      if(typeof raw!=='string' || !raw || /[\u0000-\u001f\u007f]/.test(raw)|| (/^[a-z][a-z0-9+.-]*:/i.test(raw)&&!/^\w:[\\/]/.test(raw)))return fail('bad');
+      let path=raw;
+      if(path.startsWith('~')){
+        if(!/^~(?:\/|$)/.test(path))return fail('bad');
+        stage='directoryPicker.list';
+        const picker=homePicker;
+        if(!picker?.list)return fail('home');
+        let result;try{result=await picker.list(undefined,signal);}catch{return fail('home');}
+        if(!live())return null;
+        const home=result?.ok && result.value?.home;
+        if(typeof home!=='string'||!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(home))return fail('home');
+        path=path==='~'?home:home.replace(/[\\/]$/,'')+'/'+path.slice(2);
+      }
+      // Directory-shaped paths can be listed without treating a file-stat error as type information.
+      const tryDirectory=raw.endsWith('/') || (raw.startsWith('~/') && !path.split('/').pop().includes('.'));
+      if(tryDirectory){
+        stage='workspaceFiles.list';const first=await files.list(sessionId,path,signal);
+        if(!live())return null;
+        if(first.ok)return {kind:'directory',path,listing:first.value};
+        if(codeOf(first)!=='workspace-file/not-directory')return fail(errKey(codeOf(first)),codeOf(first));
+      }
+      stage='workspaceFiles.stat';const meta=await files.stat(sessionId,path,signal);
+      if(!live())return null;
+      if(meta.ok)return {kind:'file',path,meta:meta.value};
+      if(codeOf(meta)!=='workspace-file/not-regular-file')return fail(errKey(codeOf(meta)),codeOf(meta));
+      stage='workspaceFiles.list';const listing=await files.list(sessionId,path,signal);
+      if(!live())return null;
+      if(!listing.ok)return fail(errKey(codeOf(listing)),codeOf(listing));
+      return {kind:'directory',path,listing:listing.value};
+    }catch(e){return fail(stage==='directoryPicker.list'?'home':'denied',e?.code||e?.name);}
+  }
   async function open(request){
     const {sessionId,path:raw,line,signal,onFile}=request;
     if(disposed || signal?.aborted || !sessionId || side.mounted.getSnapshot()!==sessionId)return false;
     controller?.abort(); const run=controller=new AbortController();
     const abort=()=>run.abort(); signal?.addEventListener('abort',abort,{once:true});
     const current=()=>!disposed && !run.signal.aborted && controller===run && side.mounted.getSnapshot()===sessionId;
-    let stage='path';
-    const error=(key,code)=>{const detail=typeof code==='string' && /^[\w./-]{1,80}$/.test(code)?`: ${code}`:'';if(current())reveal({sessionId,path:raw,error:key,diagnostic:stage+detail});return false;};
     try{
-      if(typeof raw!=='string' || !raw || /[\u0000-\u001f\u007f]/.test(raw)|| (/^[a-z][a-z0-9+.-]*:/i.test(raw)&&!/^\w:[\\/]/.test(raw)))return error('bad');
-      let path=raw;
-      if(path.startsWith('~')){
-        if(!/^~(?:\/|$)/.test(path))return error('bad');
-        stage='directoryPicker.list';
-        const picker=homePicker;
-        if(!picker?.list)return error('home');
-        let result;try{result=await picker.list(undefined,run.signal);}catch{return error('home');}
-        if(!current())return false;
-        const home=result?.ok && result.value?.home;
-        if(typeof home!=='string'||!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(home))return error('home');
-        path=path==='~'?home:home.replace(/[\\/]$/,'')+'/'+path.slice(2);
+      const found=await resolve(sessionId,raw,run.signal,current);
+      if(!found||!current())return false;
+      probes.remember(sessionId,raw,!found.error);
+      if(found.error){
+        const detail=typeof found.code==='string' && /^[\w./-]{1,80}$/.test(found.code)?`: ${found.code}`:'';
+        reveal({sessionId,path:raw,error:found.error,diagnostic:found.stage+detail});return false;
       }
-      // Directory-shaped paths can be listed without treating a file-stat error as type information.
-      const tryDirectory=raw.endsWith('/') || (raw.startsWith('~/') && !path.split('/').pop().includes('.'));
-      if(tryDirectory){
-        stage='workspaceFiles.list';const first=await files.list(sessionId,path,run.signal);
-        if(!current())return false;
-        if(first.ok){reveal({sessionId,path,listing:first.value});return true;}
-        if(codeOf(first)!=='workspace-file/not-directory')return error(errKey(codeOf(first)),codeOf(first));
-      }
-      stage='workspaceFiles.stat';const meta=await files.stat(sessionId,path,run.signal);
-      if(!current())return false;
-      if(meta.ok){
-        if(typeof onFile==='function' && !raw.startsWith('~')){onFile();return true;}
-        side.openResource(fileAddress(sessionId,meta.value.absolutePath),{destination:'sidebar',...(Number.isSafeInteger(line)&&line>0?{params:{line}}:{})});return true;
-      }
-      if(codeOf(meta)!=='workspace-file/not-regular-file')return error(errKey(codeOf(meta)),codeOf(meta));
-      stage='workspaceFiles.list';const listing=await files.list(sessionId,path,run.signal);
-      if(!current())return false;
-      if(!listing.ok)return error(errKey(codeOf(listing)),codeOf(listing));
-      reveal({sessionId,path,listing:listing.value});return true;
-    }catch(e){return error(stage==='directoryPicker.list'?'home':'denied',e?.code||e?.name);}
-    finally{signal?.removeEventListener('abort',abort);if(controller===run)controller=null;}
+      if(found.kind==='directory'){reveal({sessionId,path:found.path,listing:found.listing});return true;}
+      if(typeof onFile==='function' && !raw.startsWith('~')){onFile();return true;}
+      side.openResource(fileAddress(sessionId,found.meta.absolutePath),{destination:'sidebar',...(Number.isSafeInteger(line)&&line>0?{params:{line}}:{})});return true;
+    }finally{signal?.removeEventListener('abort',abort);if(controller===run)controller=null;}
   }
+  // Link probes: decide whether a path deserves a link before drawing one.
+  // Bounded concurrency, per-session cache with a TTL, cleared with the mounted session.
+  const probes=(()=>{
+    const ttl=60000,limit=4,cache=new Map(),queue=[];let running=0,gen=new AbortController();
+    const key=(s,p)=>s+'\u0000'+p;
+    const pump=()=>{
+      while(running<limit && queue.length){
+        const job=queue.shift();running++;
+        const signal=gen.signal;
+        resolve(job.sessionId,job.path,signal,()=>!disposed&&!signal.aborted)
+          .then(found=>signal.aborted||!found?undefined:!found.error,()=>signal.aborted?undefined:false)
+          .then(ok=>{
+            running--;
+            const entry=cache.get(job.key);
+            if(ok===undefined){if(entry?.job===job)cache.delete(job.key);job.done(undefined);}
+            else{if(entry?.job===job)cache.set(job.key,{ok,at:Date.now()});job.done(ok);}
+            pump();
+          });
+      }
+    };
+    return {
+      check(sessionId,path){
+        if(disposed||!sessionId||typeof path!=='string'||!path)return Promise.resolve(false);
+        const k=key(sessionId,path),hit=cache.get(k);
+        if(hit?.job)return hit.job.promise;
+        if(hit && Date.now()-hit.at<ttl)return Promise.resolve(hit.ok);
+        let done;const promise=new Promise(r=>done=r);
+        const job={key:k,sessionId,path,promise,done};
+        cache.set(k,{job});queue.push(job);pump();return promise;
+      },
+      peek(sessionId,path){const hit=cache.get(key(sessionId,path));return hit&&!hit.job&&Date.now()-hit.at<ttl?hit.ok:undefined;},
+      remember(sessionId,path,ok){if(typeof path==='string'&&!cache.get(key(sessionId,path))?.job)cache.set(key(sessionId,path),{ok,at:Date.now()});},
+      clear(){gen.abort();gen=new AbortController();for(const job of queue)job.done(undefined);queue.length=0;cache.clear();}
+    };
+  })();
   function Body({sessionId,t}){
     const snap=React.useSyncExternalStore(subscribe,()=>state);
     if(!snap||snap.sessionId!==sessionId)return h('p',null,t('idle'));
@@ -93,10 +139,11 @@ function createPathViewer(ctx, React) {
   ctx.effect(()=>ctx.sidebarRightTabs.register({id,kind,title:()=>t('title')}));
   const slot='sidebar.right.pane.tab';
   ctx.effect(()=>ctx.slots.inject(slot,()=>ctx.slots.register({name:slot,key:id,locale:ns},Body)));
-  return {open};
+  return {open,probe:(sessionId,path)=>probes.check(sessionId,path),known:(sessionId,path)=>probes.peek(sessionId,path)};
 }
 
-// Plain factory-local functions; no imports, page-wide listeners or filesystem probes.
+// Plain factory-local functions; no imports or page-wide listeners. Candidates become links
+// only after a session-scoped probe (through the viewer) says the path can be opened.
 function pathPreviewCandidate(text, native = false) {
   if (typeof text !== 'string' || !text || text.length > 4096 || text !== text.trim() || /[\u0000-\u001f\u007f]/u.test(text)) return null;
   // Markup already decodes the native file button title. Never decode it twice.
@@ -128,14 +175,48 @@ function registerPathLinks(ctx, React, viewer) {
     React.useEffect(()=>{
       const panel=ref.current?.closest(panelSel);
       if(!sessionId || !panel || panel.getAttribute('data-conversation-session')!==sessionId)return;
-      const tagged=new Set(), replaying=new WeakSet();let active;
-      const current=()=>panel.isConnected && panel.getAttribute('data-conversation-session')===sessionId;
+      const tagged=new Map(), pending=new Map(), replaying=new WeakSet();let active,live=true;
+      const current=()=>live && panel.isConnected && panel.getAttribute('data-conversation-session')===sessionId;
       const inside=el=>el.closest(panelSel)===panel && el.closest(rowSel) && el.closest(bodySel) && !el.closest('[data-chat-group-part="reasoning"],[data-turn-process-inline],pre');
+      // Probe only spans the reader can see, after their text has settled for a moment.
+      const settle=400;
+      const io=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+        for(const e of entries){const job=pending.get(e.target);if(!job)continue;job.visible=e.isIntersecting;schedule(e.target,job);}
+      }):null;
       function clear(el){if(!tagged.delete(el))return;el.removeAttribute(attr);el.removeAttribute('role');el.removeAttribute('tabindex');}
+      function tag(el,path){if(!tagged.has(el)){el.setAttribute(attr,'');el.setAttribute('role','link');el.tabIndex=0;}tagged.set(el,path);}
+      function unpend(el){const job=pending.get(el);if(!job)return;clearTimeout(job.timer);pending.delete(el);io?.unobserve(el);}
+      function schedule(el,job){
+        clearTimeout(job.timer);job.timer=undefined;
+        if(!job.visible)return;
+        job.timer=setTimeout(()=>{
+          if(pending.get(el)!==job)return;
+          pending.delete(el);io?.unobserve(el);
+          viewer.probe(sessionId,job.path).then(ok=>{
+            if(!current()||!panel.contains(el)||pending.has(el)||!eligible(el))return;
+            const now=pathPreviewCandidate(el.textContent);
+            if(!now||now.path!==job.path)return;
+            if(ok)tag(el,job.path);else clear(el);
+          });
+        },settle);
+      }
+      function pend(el,path){
+        const job=pending.get(el);
+        if(job&&job.path===path)return;
+        if(job){job.path=path;schedule(el,job);return;}  // Text changed (streaming): restart the settle timer.
+        const next={path,visible:!io,timer:undefined};pending.set(el,next);
+        if(io)io.observe(el);else schedule(el,next);
+      }
+      const eligible=el=>inside(el)&&!el.childElementCount&&!el.parentElement?.closest(blocked)&&(tagged.has(el)||(!el.hasAttribute('role')&&!el.hasAttribute('tabindex')));
       function update(el){
-        const owned=tagged.has(el);
-        if(!inside(el)||el.childElementCount||el.parentElement?.closest(blocked)||(!owned&&(el.hasAttribute('role')||el.hasAttribute('tabindex')))||!pathPreviewCandidate(el.textContent)){clear(el);return;}
-        if(!owned){tagged.add(el);el.setAttribute(attr,'');el.setAttribute('role','link');el.tabIndex=0;}
+        const target=eligible(el)&&pathPreviewCandidate(el.textContent);
+        if(!target){clear(el);unpend(el);return;}
+        if(tagged.get(el)===target.path){unpend(el);return;}
+        const known=viewer.known(sessionId,target.path);
+        if(known===true){unpend(el);tag(el,target.path);return;}
+        clear(el);
+        if(known===false){unpend(el);return;}
+        pend(el,target.path);
       }
       function added(el){
         if(!el?.matches)return;
@@ -151,7 +232,7 @@ function registerPathLinks(ctx, React, viewer) {
           if(rec.type==='attributes')added(rec.target);
           const nearest=(rec.target.nodeType===1?rec.target:rec.target.parentElement)?.closest('code');if(nearest)update(nearest);
         }
-        if(detached)for(const el of tagged)if(!panel.contains(el))clear(el);
+        if(detached){for(const el of [...tagged.keys()])if(!panel.contains(el))clear(el);for(const el of [...pending.keys()])if(!panel.contains(el))unpend(el);}
       });
       observer.observe(panel,{childList:true,subtree:true,attributes:true,characterData:true,attributeFilter:['data-text-interaction-source']});
       function activate(ev){
@@ -171,7 +252,7 @@ function registerPathLinks(ctx, React, viewer) {
         void viewer.open({sessionId,...target,signal,onFile});
       }
       panel.addEventListener('click',activate,true);panel.addEventListener('keydown',activate,true);
-      return ()=>{active?.abort();observer.disconnect();panel.removeEventListener('click',activate,true);panel.removeEventListener('keydown',activate,true);for(const el of tagged)clear(el);};
+      return ()=>{live=false;active?.abort();observer.disconnect();io?.disconnect();for(const el of [...pending.keys()])unpend(el);panel.removeEventListener('click',activate,true);panel.removeEventListener('keydown',activate,true);for(const el of [...tagged.keys()])clear(el);};
     },[sessionId]);
     return React.createElement('span',{ref,hidden:true},React.createElement('style',null,`code[${attr}]{cursor:pointer;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:.18em}code[${attr}]:hover{text-decoration-style:solid}`));
   }
@@ -241,8 +322,11 @@ function registerCommandLinks(ctx, React, viewer) {
       const panel = ref.current?.closest(panelSel);
       if (!sessionId || panel?.getAttribute('data-conversation-session') !== sessionId) return;
       const linesOwned = new Map(), targets = new WeakMap();
-      let active;
-      const current = () => panel.isConnected && panel.getAttribute('data-conversation-session') === sessionId;
+      let active, live = true;
+      // Seat-local answers, so links do not flicker once the shared cache entry expires.
+      const seen = new Map(), asked = new Set();
+      const known = path => seen.has(path) ? seen.get(path) : viewer.known(sessionId,path);
+      const current = () => live && panel.isConnected && panel.getAttribute('data-conversation-session') === sessionId;
       const eligible = term => current() && term.matches(terminalSel) && term.closest(panelSel) === panel;
       // Unwrap only our own children. Never flatten native links or discard React updates.
       function release(line) {
@@ -257,9 +341,16 @@ function registerCommandLinks(ctx, React, viewer) {
         const lines = Array.from(term.querySelectorAll(lineSel));
         const segments = commandLineSegments(lines.map(line => line.textContent));
         for (const [index,line] of lines.entries()) {
-          const {command,text,start,spans} = segments[index];
+          const {command,text,start,spans:all} = segments[index];
+          // Only paths a probe has confirmed get a link; the rest wait for their answer.
+          const spans = all.filter(r => known(r.path) === true);
+          for (const r of all) if (known(r.path) === undefined && !asked.has(r.path)) {
+            asked.add(r.path);
+            viewer.probe(sessionId,r.path).then(ok => { if (!live) return; if (ok === undefined) { asked.delete(r.path); return; } seen.set(r.path,ok); if (eligible(term)) update(term); });
+          }
+          const key = spans.map(r => r.start + ':' + r.path).join('\n');
           const old = linesOwned.get(line);
-          if (old && old.command === command && old.start === start && !line.closest(interactive) &&
+          if (old && old.command === command && old.start === start && old.key === key && !line.closest(interactive) &&
               line.children.length === old.links.length && old.links.every(el => el.parentNode === line && el.textContent === targets.get(el)?.path)) continue;
           if (old) release(line);
           if (!spans.length || line.childElementCount || line.closest(interactive)) continue;
@@ -273,7 +364,7 @@ function registerCommandLinks(ctx, React, viewer) {
             targets.set(el,{path:r.path,term,line}); links.push(el); frag.append(el); at = r.end-start;
           }
           frag.append(text.slice(at)); line.replaceChildren(frag);
-          linesOwned.set(line,{links,command,start});
+          linesOwned.set(line,{links,command,start,key});
         }
       }
       for (const term of panel.querySelectorAll(terminalSel)) update(term);
@@ -308,7 +399,7 @@ function registerCommandLinks(ctx, React, viewer) {
       }
       panel.addEventListener('click',activate); panel.addEventListener('keydown',activate);
       return () => {
-        observer.disconnect(); active?.abort(); panel.removeEventListener('click',activate); panel.removeEventListener('keydown',activate);
+        live = false; observer.disconnect(); active?.abort(); panel.removeEventListener('click',activate); panel.removeEventListener('keydown',activate);
         for (const line of linesOwned.keys()) release(line);
       };
     },[sessionId]);

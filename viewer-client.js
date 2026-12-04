@@ -15,7 +15,7 @@ function createPathViewer(ctx, React) {
   const listeners=new Set();
   const subscribe=fn=>{listeners.add(fn);return ()=>listeners.delete(fn);};
   const publish=next=>{state=next; for(const fn of listeners)fn();};
-  const reset=()=>{controller?.abort();controller=null;publish(null);};
+  const reset=()=>{controller?.abort();controller=null;probes.clear();publish(null);};
   ctx.effect(()=>{const off=side.mounted.subscribe(reset);return ()=>{disposed=true;off();reset();listeners.clear();};});
   const fileAddress=(sessionId,path)=>{
     const esc=s=>encodeURIComponent(s).replace(/%3A/gi,':');
@@ -27,50 +27,96 @@ function createPathViewer(ctx, React) {
   }
   const codeOf=r=>r?.error?.code;
   const errKey=code=>code==='workspace-file/outside-workspace'?'outside':code==='workspace-file/not-found'?'missing':code==='workspace-file/not-directory'?'other':'denied';
+  // Shared by clicks and link probes. Returns null when `live()` turns false mid-way.
+  async function resolve(sessionId,raw,signal,live){
+    let stage='path';
+    const fail=(error,code)=>({error,code,stage});
+    try{
+      if(typeof raw!=='string' || !raw || /[\u0000-\u001f\u007f]/.test(raw)|| (/^[a-z][a-z0-9+.-]*:/i.test(raw)&&!/^\w:[\\/]/.test(raw)))return fail('bad');
+      let path=raw;
+      if(path.startsWith('~')){
+        if(!/^~(?:\/|$)/.test(path))return fail('bad');
+        stage='directoryPicker.list';
+        const picker=homePicker;
+        if(!picker?.list)return fail('home');
+        let result;try{result=await picker.list(undefined,signal);}catch{return fail('home');}
+        if(!live())return null;
+        const home=result?.ok && result.value?.home;
+        if(typeof home!=='string'||!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(home))return fail('home');
+        path=path==='~'?home:home.replace(/[\\/]$/,'')+'/'+path.slice(2);
+      }
+      // Directory-shaped paths can be listed without treating a file-stat error as type information.
+      const tryDirectory=raw.endsWith('/') || (raw.startsWith('~/') && !path.split('/').pop().includes('.'));
+      if(tryDirectory){
+        stage='workspaceFiles.list';const first=await files.list(sessionId,path,signal);
+        if(!live())return null;
+        if(first.ok)return {kind:'directory',path,listing:first.value};
+        if(codeOf(first)!=='workspace-file/not-directory')return fail(errKey(codeOf(first)),codeOf(first));
+      }
+      stage='workspaceFiles.stat';const meta=await files.stat(sessionId,path,signal);
+      if(!live())return null;
+      if(meta.ok)return {kind:'file',path,meta:meta.value};
+      if(codeOf(meta)!=='workspace-file/not-regular-file')return fail(errKey(codeOf(meta)),codeOf(meta));
+      stage='workspaceFiles.list';const listing=await files.list(sessionId,path,signal);
+      if(!live())return null;
+      if(!listing.ok)return fail(errKey(codeOf(listing)),codeOf(listing));
+      return {kind:'directory',path,listing:listing.value};
+    }catch(e){return fail(stage==='directoryPicker.list'?'home':'denied',e?.code||e?.name);}
+  }
   async function open(request){
     const {sessionId,path:raw,line,signal,onFile}=request;
     if(disposed || signal?.aborted || !sessionId || side.mounted.getSnapshot()!==sessionId)return false;
     controller?.abort(); const run=controller=new AbortController();
     const abort=()=>run.abort(); signal?.addEventListener('abort',abort,{once:true});
     const current=()=>!disposed && !run.signal.aborted && controller===run && side.mounted.getSnapshot()===sessionId;
-    let stage='path';
-    const error=(key,code)=>{const detail=typeof code==='string' && /^[\w./-]{1,80}$/.test(code)?`: ${code}`:'';if(current())reveal({sessionId,path:raw,error:key,diagnostic:stage+detail});return false;};
     try{
-      if(typeof raw!=='string' || !raw || /[\u0000-\u001f\u007f]/.test(raw)|| (/^[a-z][a-z0-9+.-]*:/i.test(raw)&&!/^\w:[\\/]/.test(raw)))return error('bad');
-      let path=raw;
-      if(path.startsWith('~')){
-        if(!/^~(?:\/|$)/.test(path))return error('bad');
-        stage='directoryPicker.list';
-        const picker=homePicker;
-        if(!picker?.list)return error('home');
-        let result;try{result=await picker.list(undefined,run.signal);}catch{return error('home');}
-        if(!current())return false;
-        const home=result?.ok && result.value?.home;
-        if(typeof home!=='string'||!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(home))return error('home');
-        path=path==='~'?home:home.replace(/[\\/]$/,'')+'/'+path.slice(2);
+      const found=await resolve(sessionId,raw,run.signal,current);
+      if(!found||!current())return false;
+      probes.remember(sessionId,raw,!found.error);
+      if(found.error){
+        const detail=typeof found.code==='string' && /^[\w./-]{1,80}$/.test(found.code)?`: ${found.code}`:'';
+        reveal({sessionId,path:raw,error:found.error,diagnostic:found.stage+detail});return false;
       }
-      // Directory-shaped paths can be listed without treating a file-stat error as type information.
-      const tryDirectory=raw.endsWith('/') || (raw.startsWith('~/') && !path.split('/').pop().includes('.'));
-      if(tryDirectory){
-        stage='workspaceFiles.list';const first=await files.list(sessionId,path,run.signal);
-        if(!current())return false;
-        if(first.ok){reveal({sessionId,path,listing:first.value});return true;}
-        if(codeOf(first)!=='workspace-file/not-directory')return error(errKey(codeOf(first)),codeOf(first));
-      }
-      stage='workspaceFiles.stat';const meta=await files.stat(sessionId,path,run.signal);
-      if(!current())return false;
-      if(meta.ok){
-        if(typeof onFile==='function' && !raw.startsWith('~')){onFile();return true;}
-        side.openResource(fileAddress(sessionId,meta.value.absolutePath),{destination:'sidebar',...(Number.isSafeInteger(line)&&line>0?{params:{line}}:{})});return true;
-      }
-      if(codeOf(meta)!=='workspace-file/not-regular-file')return error(errKey(codeOf(meta)),codeOf(meta));
-      stage='workspaceFiles.list';const listing=await files.list(sessionId,path,run.signal);
-      if(!current())return false;
-      if(!listing.ok)return error(errKey(codeOf(listing)),codeOf(listing));
-      reveal({sessionId,path,listing:listing.value});return true;
-    }catch(e){return error(stage==='directoryPicker.list'?'home':'denied',e?.code||e?.name);}
-    finally{signal?.removeEventListener('abort',abort);if(controller===run)controller=null;}
+      if(found.kind==='directory'){reveal({sessionId,path:found.path,listing:found.listing});return true;}
+      if(typeof onFile==='function' && !raw.startsWith('~')){onFile();return true;}
+      side.openResource(fileAddress(sessionId,found.meta.absolutePath),{destination:'sidebar',...(Number.isSafeInteger(line)&&line>0?{params:{line}}:{})});return true;
+    }finally{signal?.removeEventListener('abort',abort);if(controller===run)controller=null;}
   }
+  // Link probes: decide whether a path deserves a link before drawing one.
+  // Bounded concurrency, per-session cache with a TTL, cleared with the mounted session.
+  const probes=(()=>{
+    const ttl=60000,limit=4,cache=new Map(),queue=[];let running=0,gen=new AbortController();
+    const key=(s,p)=>s+'\u0000'+p;
+    const pump=()=>{
+      while(running<limit && queue.length){
+        const job=queue.shift();running++;
+        const signal=gen.signal;
+        resolve(job.sessionId,job.path,signal,()=>!disposed&&!signal.aborted)
+          .then(found=>signal.aborted||!found?undefined:!found.error,()=>signal.aborted?undefined:false)
+          .then(ok=>{
+            running--;
+            const entry=cache.get(job.key);
+            if(ok===undefined){if(entry?.job===job)cache.delete(job.key);job.done(undefined);}
+            else{if(entry?.job===job)cache.set(job.key,{ok,at:Date.now()});job.done(ok);}
+            pump();
+          });
+      }
+    };
+    return {
+      check(sessionId,path){
+        if(disposed||!sessionId||typeof path!=='string'||!path)return Promise.resolve(false);
+        const k=key(sessionId,path),hit=cache.get(k);
+        if(hit?.job)return hit.job.promise;
+        if(hit && Date.now()-hit.at<ttl)return Promise.resolve(hit.ok);
+        let done;const promise=new Promise(r=>done=r);
+        const job={key:k,sessionId,path,promise,done};
+        cache.set(k,{job});queue.push(job);pump();return promise;
+      },
+      peek(sessionId,path){const hit=cache.get(key(sessionId,path));return hit&&!hit.job&&Date.now()-hit.at<ttl?hit.ok:undefined;},
+      remember(sessionId,path,ok){if(typeof path==='string'&&!cache.get(key(sessionId,path))?.job)cache.set(key(sessionId,path),{ok,at:Date.now()});},
+      clear(){gen.abort();gen=new AbortController();for(const job of queue)job.done(undefined);queue.length=0;cache.clear();}
+    };
+  })();
   function Body({sessionId,t}){
     const snap=React.useSyncExternalStore(subscribe,()=>state);
     if(!snap||snap.sessionId!==sessionId)return h('p',null,t('idle'));
@@ -89,5 +135,5 @@ function createPathViewer(ctx, React) {
   ctx.effect(()=>ctx.sidebarRightTabs.register({id,kind,title:()=>t('title')}));
   const slot='sidebar.right.pane.tab';
   ctx.effect(()=>ctx.slots.inject(slot,()=>ctx.slots.register({name:slot,key:id,locale:ns},Body)));
-  return {open};
+  return {open,probe:(sessionId,path)=>probes.check(sessionId,path),known:(sessionId,path)=>probes.peek(sessionId,path)};
 }

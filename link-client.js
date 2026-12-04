@@ -1,4 +1,5 @@
-// Plain factory-local functions; no imports, page-wide listeners or filesystem probes.
+// Plain factory-local functions; no imports or page-wide listeners. Candidates become links
+// only after a session-scoped probe (through the viewer) says the path can be opened.
 function pathPreviewCandidate(text, native = false) {
   if (typeof text !== 'string' || !text || text.length > 4096 || text !== text.trim() || /[\u0000-\u001f\u007f]/u.test(text)) return null;
   // Markup already decodes the native file button title. Never decode it twice.
@@ -30,14 +31,48 @@ function registerPathLinks(ctx, React, viewer) {
     React.useEffect(()=>{
       const panel=ref.current?.closest(panelSel);
       if(!sessionId || !panel || panel.getAttribute('data-conversation-session')!==sessionId)return;
-      const tagged=new Set(), replaying=new WeakSet();let active;
-      const current=()=>panel.isConnected && panel.getAttribute('data-conversation-session')===sessionId;
+      const tagged=new Map(), pending=new Map(), replaying=new WeakSet();let active,live=true;
+      const current=()=>live && panel.isConnected && panel.getAttribute('data-conversation-session')===sessionId;
       const inside=el=>el.closest(panelSel)===panel && el.closest(rowSel) && el.closest(bodySel) && !el.closest('[data-chat-group-part="reasoning"],[data-turn-process-inline],pre');
+      // Probe only spans the reader can see, after their text has settled for a moment.
+      const settle=400;
+      const io=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+        for(const e of entries){const job=pending.get(e.target);if(!job)continue;job.visible=e.isIntersecting;schedule(e.target,job);}
+      }):null;
       function clear(el){if(!tagged.delete(el))return;el.removeAttribute(attr);el.removeAttribute('role');el.removeAttribute('tabindex');}
+      function tag(el,path){if(!tagged.has(el)){el.setAttribute(attr,'');el.setAttribute('role','link');el.tabIndex=0;}tagged.set(el,path);}
+      function unpend(el){const job=pending.get(el);if(!job)return;clearTimeout(job.timer);pending.delete(el);io?.unobserve(el);}
+      function schedule(el,job){
+        clearTimeout(job.timer);job.timer=undefined;
+        if(!job.visible)return;
+        job.timer=setTimeout(()=>{
+          if(pending.get(el)!==job)return;
+          pending.delete(el);io?.unobserve(el);
+          viewer.probe(sessionId,job.path).then(ok=>{
+            if(!current()||!panel.contains(el)||pending.has(el)||!eligible(el))return;
+            const now=pathPreviewCandidate(el.textContent);
+            if(!now||now.path!==job.path)return;
+            if(ok)tag(el,job.path);else clear(el);
+          });
+        },settle);
+      }
+      function pend(el,path){
+        const job=pending.get(el);
+        if(job&&job.path===path)return;
+        if(job){job.path=path;schedule(el,job);return;}  // Text changed (streaming): restart the settle timer.
+        const next={path,visible:!io,timer:undefined};pending.set(el,next);
+        if(io)io.observe(el);else schedule(el,next);
+      }
+      const eligible=el=>inside(el)&&!el.childElementCount&&!el.parentElement?.closest(blocked)&&(tagged.has(el)||(!el.hasAttribute('role')&&!el.hasAttribute('tabindex')));
       function update(el){
-        const owned=tagged.has(el);
-        if(!inside(el)||el.childElementCount||el.parentElement?.closest(blocked)||(!owned&&(el.hasAttribute('role')||el.hasAttribute('tabindex')))||!pathPreviewCandidate(el.textContent)){clear(el);return;}
-        if(!owned){tagged.add(el);el.setAttribute(attr,'');el.setAttribute('role','link');el.tabIndex=0;}
+        const target=eligible(el)&&pathPreviewCandidate(el.textContent);
+        if(!target){clear(el);unpend(el);return;}
+        if(tagged.get(el)===target.path){unpend(el);return;}
+        const known=viewer.known(sessionId,target.path);
+        if(known===true){unpend(el);tag(el,target.path);return;}
+        clear(el);
+        if(known===false){unpend(el);return;}
+        pend(el,target.path);
       }
       function added(el){
         if(!el?.matches)return;
@@ -53,7 +88,7 @@ function registerPathLinks(ctx, React, viewer) {
           if(rec.type==='attributes')added(rec.target);
           const nearest=(rec.target.nodeType===1?rec.target:rec.target.parentElement)?.closest('code');if(nearest)update(nearest);
         }
-        if(detached)for(const el of tagged)if(!panel.contains(el))clear(el);
+        if(detached){for(const el of [...tagged.keys()])if(!panel.contains(el))clear(el);for(const el of [...pending.keys()])if(!panel.contains(el))unpend(el);}
       });
       observer.observe(panel,{childList:true,subtree:true,attributes:true,characterData:true,attributeFilter:['data-text-interaction-source']});
       function activate(ev){
@@ -73,7 +108,7 @@ function registerPathLinks(ctx, React, viewer) {
         void viewer.open({sessionId,...target,signal,onFile});
       }
       panel.addEventListener('click',activate,true);panel.addEventListener('keydown',activate,true);
-      return ()=>{active?.abort();observer.disconnect();panel.removeEventListener('click',activate,true);panel.removeEventListener('keydown',activate,true);for(const el of tagged)clear(el);};
+      return ()=>{live=false;active?.abort();observer.disconnect();io?.disconnect();for(const el of [...pending.keys()])unpend(el);panel.removeEventListener('click',activate,true);panel.removeEventListener('keydown',activate,true);for(const el of [...tagged.keys()])clear(el);};
     },[sessionId]);
     return React.createElement('span',{ref,hidden:true},React.createElement('style',null,`code[${attr}]{cursor:pointer;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:.18em}code[${attr}]:hover{text-decoration-style:solid}`));
   }

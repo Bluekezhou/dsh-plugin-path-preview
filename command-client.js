@@ -24,8 +24,11 @@ function registerCommandLinks(ctx, React, viewer) {
       const panel = ref.current?.closest(panelSel);
       if (!sessionId || panel?.getAttribute('data-conversation-session') !== sessionId) return;
       const linesOwned = new Map(), targets = new WeakMap();
-      let active;
-      const current = () => panel.isConnected && panel.getAttribute('data-conversation-session') === sessionId;
+      let active, live = true;
+      // Seat-local answers, so links do not flicker once the shared cache entry expires.
+      const seen = new Map(), asked = new Set();
+      const known = path => seen.has(path) ? seen.get(path) : viewer.known(sessionId,path);
+      const current = () => live && panel.isConnected && panel.getAttribute('data-conversation-session') === sessionId;
       const eligible = term => current() && term.matches(terminalSel) && term.closest(panelSel) === panel;
       // Unwrap only our own children. Never flatten native links or discard React updates.
       function release(line) {
@@ -40,9 +43,16 @@ function registerCommandLinks(ctx, React, viewer) {
         const lines = Array.from(term.querySelectorAll(lineSel));
         const segments = commandLineSegments(lines.map(line => line.textContent));
         for (const [index,line] of lines.entries()) {
-          const {command,text,start,spans} = segments[index];
+          const {command,text,start,spans:all} = segments[index];
+          // Only paths a probe has confirmed get a link; the rest wait for their answer.
+          const spans = all.filter(r => known(r.path) === true);
+          for (const r of all) if (known(r.path) === undefined && !asked.has(r.path)) {
+            asked.add(r.path);
+            viewer.probe(sessionId,r.path).then(ok => { if (!live) return; if (ok === undefined) { asked.delete(r.path); return; } seen.set(r.path,ok); if (eligible(term)) update(term); });
+          }
+          const key = spans.map(r => r.start + ':' + r.path).join('\n');
           const old = linesOwned.get(line);
-          if (old && old.command === command && old.start === start && !line.closest(interactive) &&
+          if (old && old.command === command && old.start === start && old.key === key && !line.closest(interactive) &&
               line.children.length === old.links.length && old.links.every(el => el.parentNode === line && el.textContent === targets.get(el)?.path)) continue;
           if (old) release(line);
           if (!spans.length || line.childElementCount || line.closest(interactive)) continue;
@@ -56,7 +66,7 @@ function registerCommandLinks(ctx, React, viewer) {
             targets.set(el,{path:r.path,term,line}); links.push(el); frag.append(el); at = r.end-start;
           }
           frag.append(text.slice(at)); line.replaceChildren(frag);
-          linesOwned.set(line,{links,command,start});
+          linesOwned.set(line,{links,command,start,key});
         }
       }
       for (const term of panel.querySelectorAll(terminalSel)) update(term);
@@ -91,7 +101,7 @@ function registerCommandLinks(ctx, React, viewer) {
       }
       panel.addEventListener('click',activate); panel.addEventListener('keydown',activate);
       return () => {
-        observer.disconnect(); active?.abort(); panel.removeEventListener('click',activate); panel.removeEventListener('keydown',activate);
+        live = false; observer.disconnect(); active?.abort(); panel.removeEventListener('click',activate); panel.removeEventListener('keydown',activate);
         for (const line of linesOwned.keys()) release(line);
       };
     },[sessionId]);
