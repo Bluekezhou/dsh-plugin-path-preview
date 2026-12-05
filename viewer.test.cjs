@@ -60,3 +60,19 @@ test('a directory outside the workspace is not linkable even though stat reports
  const f=setup({stat:dir,list:()=>err('workspace-file/outside-workspace')});assert.equal(await f.viewer.probe('sess','/srv/data'),false);
  const g=setup({stat:dir,list:()=>ok({path:'src',entries:[]})});assert.equal(await g.viewer.probe('sess','src'),true);
 });
+test('directory view draws through the native tree Factory and lists a level when it is expanded',async()=>{
+ const calls=[],bodies={};let mounted='sess';
+ const React={useSyncExternalStore:(_,get)=>get(),useMemo:f=>f(),createElement:(...a)=>a,Fragment:'f'};
+ const ctx={remote:{workspaceFiles:{stat:async()=>err('workspace-file/not-regular-file'),list:async(s,p)=>{calls.push(p);return ok(p==='/w/pkg'?{path:'pkg',entries:[{name:'locale',type:'directory'},{name:'a.js',type:'file'},{name:'.git',type:'directory'}]}:{path:'pkg/locale',entries:[{name:'zh.json',type:'file'}]});}}},
+  sidebarRight:{mounted:{getSnapshot:()=>mounted,subscribe:()=>()=>{}},tabsIn:()=>[],openResource:(...a)=>calls.push(['file',...a]),openTab(){}},locale:{register(){},bind(){return x=>x;}},
+  sidebarRightTabs:{register(){},candidates:()=>[{}]},slots:{inject(_,fn){fn();},register(o,c){bodies[o.name]=c;}},effect(fn){fn();},inject(){}};
+ const viewer=create(ctx,React);assert.equal(await viewer.open({sessionId:'sess',path:'/w/pkg'}),true);
+ let input;const props={sessionId:'sess',t:x=>x,useSessions:f=>f({byId:{sess:{cwd:'/w'}}}),renderFactorySlot:(name,value)=>{assert.equal(name,'sidebar.files.tree');input=value;return 'tree';}};
+ bodies['sidebar.right.pane.tab'](props);
+ assert.deepEqual(JSON.parse(JSON.stringify(input.entries.map(e=>[e.path,e.meta.kind,e.meta.hidden]))),[['locale','directory',false],['a.js','file',false],['.git','directory',true]]);
+ input.onToggle(input.entries[0],true);await new Promise(r=>setTimeout(r,0));
+ bodies['sidebar.right.pane.tab'](props);assert.deepEqual([...input.expanded],['locale']);assert.ok(input.entries.some(e=>e.path==='locale/zh.json'));
+ assert.deepEqual(calls.slice(-1),['/w/pkg/locale']);
+ input.onOpen(input.entries.find(e=>e.path==='locale/zh.json'));assert.equal(calls.at(-1)[1],'dsh-resource://file/session/sess/pkg/locale/zh.json');
+ assert.ok(bodies['sidebar.right.pane.tab.title'],'folder title registered');
+});
