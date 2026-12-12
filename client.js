@@ -398,7 +398,28 @@ function registerCommandLinks(ctx, React, viewer) {
       const linesOwned = new Map(), targets = new WeakMap();
       let active, live = true;
       // Seat-local answers, so links do not flicker once the shared cache entry expires.
-      const seen = new Map(), asked = new Set();
+      const seen = new Map(), waiting = new Map(), ready = new Set();
+      let frame = null;
+      function flush() {
+        frame = null;
+        for (const term of ready) update(term);
+        ready.clear();
+      }
+      function check(path,term) {
+        const subscribers = waiting.get(path);
+        if (subscribers) { subscribers.add(term); return; }
+        waiting.set(path,new Set([term]));
+        viewer.probe(sessionId,path).then(ok => {
+          if (!live) return;
+          const terms = waiting.get(path);
+          waiting.delete(path);
+          if (ok === undefined) return;
+          seen.set(path,ok);
+          if (!ok) return; // Plain text needs no redraw.
+          for (const t of terms) ready.add(t);
+          if (frame === null) frame = requestAnimationFrame(flush);
+        });
+      }
       const known = path => seen.has(path) ? seen.get(path) : viewer.known(sessionId,path);
       const current = () => live && panel.isConnected && panel.getAttribute('data-conversation-session') === sessionId;
       const eligible = term => current() && term.matches(terminalSel) && term.closest(panelSel) === panel;
@@ -418,10 +439,7 @@ function registerCommandLinks(ctx, React, viewer) {
           const {command,text,start,spans:all} = segments[index];
           // Only paths a probe has confirmed get a link; the rest wait for their answer.
           const spans = all.filter(r => known(r.path) === true);
-          for (const r of all) if (known(r.path) === undefined && !asked.has(r.path)) {
-            asked.add(r.path);
-            viewer.probe(sessionId,r.path).then(ok => { if (!live) return; if (ok === undefined) { asked.delete(r.path); return; } seen.set(r.path,ok); if (eligible(term)) update(term); });
-          }
+          for (const r of all) if (known(r.path) === undefined) check(r.path,term);
           const key = spans.map(r => r.start + ':' + r.path).join('\n');
           const old = linesOwned.get(line);
           if (old && old.command === command && old.start === start && old.key === key && !line.closest(interactive) &&
@@ -474,6 +492,8 @@ function registerCommandLinks(ctx, React, viewer) {
       panel.addEventListener('click',activate); panel.addEventListener('keydown',activate);
       return () => {
         live = false; observer.disconnect(); active?.abort(); panel.removeEventListener('click',activate); panel.removeEventListener('keydown',activate);
+        if (frame !== null) cancelAnimationFrame(frame);
+        ready.clear(); waiting.clear();
         for (const line of linesOwned.keys()) release(line);
       };
     },[sessionId]);

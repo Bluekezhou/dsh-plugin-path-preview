@@ -20,14 +20,19 @@ test('command paths are wrapped only after the probe confirms them',async()=>{
   createElement:()=>{const el={childNodes:[],attrs:{},setAttribute(k,v){this.attrs[k]=v;},get textContent(){return text(this);},set textContent(v){this.childNodes=[v];},closest:()=>null,replaceWith(...x){const i=this.parentNode.childNodes.indexOf(this);this.parentNode.childNodes.splice(i,1,...x);this.parentNode=null;}};return el;}};
  const line={ownerDocument:doc,childNodes:['cat /tmp/ok /tmp/gone'],get textContent(){return text(this);},get children(){return this.childNodes.filter(n=>typeof n!=='string');},get childElementCount(){return this.children.length;},closest:()=>null,
   replaceChildren(frag){this.childNodes=frag.childNodes;for(const n of this.childNodes)if(typeof n!=='string')n.parentNode=this;}};
- let panel;const term={matches:()=>true,closest:()=>panel,querySelectorAll:()=>[line]};
- panel={isConnected:true,getAttribute:()=> 's',querySelectorAll:()=>[term],addEventListener(){},removeEventListener(){},contains:()=>true};
- const register=vm.runInNewContext(source+'\nregisterCommandLinks',{MutationObserver:class{observe(){}disconnect(){}}});
+ const other=Object.create(null,Object.getOwnPropertyDescriptors(line));other.childNodes=['cat /tmp/ok /tmp/more'];
+ let panel,reads=0;const terminal=l=>({matches:()=>true,closest:()=>panel,querySelectorAll:()=>{reads++;return [l];}});
+ const terms=[terminal(line),terminal(other)],frames=[];
+ panel={isConnected:true,getAttribute:()=> 's',querySelectorAll:()=>terms,addEventListener(){},removeEventListener(){},contains:()=>true};
+ const register=vm.runInNewContext(source+'\nregisterCommandLinks',{requestAnimationFrame:f=>frames.push(f),MutationObserver:class{observe(){}disconnect(){}}});
  let mount,cleanup;const asked=[];
  register({slots:{inject:(_,cb)=>cb(),register:(_,c)=>mount=c}},{useRef:()=>({current:{closest:()=>panel}}),useEffect:f=>{cleanup=f();},createElement:()=>null},
-  {open(){},known:()=>undefined,probe:(_,p)=>{asked.push(p);return Promise.resolve(p==='/tmp/ok');}});
- mount({sessionId:'s'});assert.deepEqual(asked,['/tmp/ok','/tmp/gone']);assert.equal(line.childElementCount,0,'nothing linked before answers');
- await new Promise(r=>setTimeout(r,0));
+  {open(){},known:()=>undefined,probe:(_,p)=>{asked.push(p);return Promise.resolve(p!=='/tmp/gone');}});
+ mount({sessionId:'s'});assert.deepEqual(asked,['/tmp/ok','/tmp/gone','/tmp/more']);assert.equal(line.childElementCount,0,'nothing linked before answers');
+ await Promise.resolve();
+ assert.equal(frames.length,1);assert.equal(reads,2);frames.shift()();
+ assert.equal(reads,4,'each card refreshed just once');
+ assert.deepEqual(other.children.map(n=>n.textContent),['/tmp/ok','/tmp/more']);
  assert.deepEqual(line.children.map(n=>n.textContent),['/tmp/ok']);assert.equal(line.textContent,'cat /tmp/ok /tmp/gone');
  cleanup();assert.equal(line.childElementCount,0);assert.equal(line.textContent,'cat /tmp/ok /tmp/gone');
 });
