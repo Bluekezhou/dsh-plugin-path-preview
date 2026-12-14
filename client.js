@@ -240,8 +240,8 @@ function pathPreviewCandidate(text, native = false) {
 function registerPathLinks(ctx, React, viewer) {
   const slot='conversation.composer.dock', panelSel='[data-conversation-content][data-conversation-session]';
   const rowSel='[data-chat-flow-kind="assistant-step"]', bodySel='[data-text-interaction-source]:not([data-markdown-variant])';
-  // DSH 0.2.2-rc.5's MarkdownFileLink emits a button (not an anchor). Fail closed if its contract changes.
-  const nativeSel='button._fileLink_13jw0_59._fileMention_13jw0_92[title]';
+  // Only RC1 MarkdownFileLink buttons with a path title, not image previews.
+  const nativeSel='button.G5Nw3G_fileLink.G5Nw3G_fileMention[title]';
   const attr='data-dsh-path-preview-code';
   const blocked='pre,a,button,input,textarea,select,[contenteditable="true"],[role="button"],[role="link"]';
   function Seat({sessionId}) {

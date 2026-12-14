@@ -2,6 +2,7 @@
   "name": "dsh-plugin-path-preview",
   "version": "0.2.0",
   "private": true,
+  "engines": { "dsh": "0.3.0-rc.1" },
   "type": "module",
   "description": "Preview files and browse directories referenced in DSH replies.",
   "scripts": {

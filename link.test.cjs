@@ -18,7 +18,7 @@ test('listeners use slot-owned session, link only probed-accessible code and cle
  const tag=new Set();
  function choose(el,s){if(s.startsWith('[data-conversation-content]'))return panel;if(s==='[data-chat-flow-kind="assistant-step"]'||s.startsWith('[data-text-interaction-source]'))return {};if(s.startsWith('code['))return el;return null;}
  const code={textContent:'./src/file.ts:4',childElementCount:0,parentElement:{closest:()=>null},closest(s){return choose(this,s);},matches:()=>false,hasAttribute:k=>tag.has(k),setAttribute:k=>tag.add(k),removeAttribute:k=>tag.delete(k)};
- let clicks=0;const native={title:'src/file.ts',matches:s=>s.startsWith('button._fileLink_'),closest(s){return choose(this,s);},click(){++clicks;fire(this);}};
+ let clicks=0;const native={title:'src/file.ts',matches:s=>s==='button.G5Nw3G_fileLink.G5Nw3G_fileMention[title]',closest(s){return choose(this,s);},click(){++clicks;fire(this);}};
  class Observer{constructor(cb){observer=this;this.cb=cb;}observe(el){assert.equal(el,panel);}disconnect(){this.done=true;}}
  const register=vm.runInNewContext(src+'\nregisterPathLinks',{MutationObserver:Observer,AbortController,setTimeout:(f)=>setTimeout(f,0),clearTimeout,window:{getSelection:()=>({isCollapsed:selection})}});
  const React={useRef:()=>({current:{closest:()=>panel}}),useEffect:f=>{cleanup=f();},createElement:()=>null};
